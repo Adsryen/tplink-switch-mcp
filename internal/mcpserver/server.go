@@ -148,8 +148,6 @@ func (s *Server) registerTools() {
 		command     string
 	}{
 		{"switch_info", "Show switch system information (show system-info): model, uptime, firmware, serial, etc.", "show system-info"},
-		{"port_status", "Show port status table (show interface status).", "show interface status"},
-		{"vlan_list", "Show VLAN table (show vlan).", "show vlan"},
 		{"running_config", "Show the running configuration (show running-config). May be long and contains sensitive settings.", "show running-config"},
 	}
 	for _, item := range simple {
@@ -167,6 +165,42 @@ func (s *Server) registerTools() {
 			return toolText(output)
 		})
 	}
+
+	s.mcp.AddTool(mcp.NewTool("port_status",
+		mcp.WithDescription("Show port status table (show interface status). With structured=true returns JSON rows (port, status, speed, duplex, flow_control, jumbo, medium, pattern, loopback, eee). Read-only."),
+		mcp.WithBoolean("structured", mcp.DefaultBool(false), mcp.Description("Return parsed JSON rows instead of raw text.")),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+	), func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		output, err := b.cli.Run(ctx, "show interface status")
+		if err != nil {
+			return toolError(err)
+		}
+		if !request.GetBool("structured", false) {
+			return toolText(output)
+		}
+		rows := parsePortStatus(output)
+		return toolJSON(map[string]any{"command": "show interface status", "returned": len(rows), "rows": rows})
+	})
+
+	s.mcp.AddTool(mcp.NewTool("vlan_list",
+		mcp.WithDescription("Show VLAN table (show vlan). With structured=true returns JSON rows (vlan, name, status, ports). Read-only."),
+		mcp.WithBoolean("structured", mcp.DefaultBool(false), mcp.Description("Return parsed JSON rows instead of raw text.")),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+	), func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		output, err := b.cli.Run(ctx, "show vlan")
+		if err != nil {
+			return toolError(err)
+		}
+		if !request.GetBool("structured", false) {
+			return toolText(output)
+		}
+		rows := parseVLANList(output)
+		return toolJSON(map[string]any{"command": "show vlan", "returned": len(rows), "rows": rows})
+	})
 
 	s.mcp.AddTool(mcp.NewTool("show_command",
 		mcp.WithDescription("Run one read-only CLI command. The command must start with 'show ' or 'display '; newlines, semicolons and command chaining are rejected. Read-only."),
@@ -301,6 +335,25 @@ func (s *Server) registerTools() {
 			return toolError(err)
 		}
 		return toolText(output)
+	})
+
+	s.mcp.AddTool(mcp.NewTool("config_diff",
+		mcp.WithDescription("Compare the current running configuration (show running-config) with a local backup .cfg file. Returns added lines (current only) and removed lines (backup only) with line numbers. Read-only."),
+		mcp.WithString("backup_path", mcp.Required(), mcp.Description("Local backup file path, e.g. a file written by config_backup.")),
+		mcp.WithNumber("max_lines", mcp.DefaultNumber(50), mcp.Min(1), mcp.Max(200), mcp.Description("Maximum added/removed lines to return for each side (default 50, max 200).")),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+	), func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		backupPath, err := request.RequireString("backup_path")
+		if err != nil {
+			return toolError(err)
+		}
+		result, err := b.ConfigDiff(ctx, backupPath, request.GetInt("max_lines", 50))
+		if err != nil {
+			return toolError(err)
+		}
+		return toolJSON(result)
 	})
 }
 
