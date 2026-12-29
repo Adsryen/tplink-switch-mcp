@@ -1,0 +1,9 @@
+.git
+.github
+tplink-switch-mcp
+tplink-switch-mcp-*
+*.exe
+*.test
+.env
+.env.*
+dist/

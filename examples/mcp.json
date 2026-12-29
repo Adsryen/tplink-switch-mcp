@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "tplink-switch": {
+      "command": "C:\\path\\to\\tplink-switch-mcp.exe",
+      "env": {
+        "TPLINK_SWITCH_HOST": "192.168.30.2",
+        "TPLINK_SWITCH_PORT": "22",
+        "TPLINK_SWITCH_USERNAME": "admin",
+        "TPLINK_SWITCH_PASSWORD": "change-me",
+        "TPLINK_SWITCH_INSECURE_SKIP_HOST_KEY": "true",
+        "TPLINK_SWITCH_ALLOW_WRITE": "false"
+      }
+    }
+  }
+}
