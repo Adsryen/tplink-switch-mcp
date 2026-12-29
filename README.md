@@ -15,14 +15,15 @@
 | 工具 | 说明 |
 |---|---|
 | `switch_info` | 执行 `show system-info`：型号、运行时间、固件、序列号等 |
-| `port_status` | 执行 `show interface status`：端口状态、速率、双工 |
-| `vlan_list` | 执行 `show vlan`：VLAN 与端口成员 |
+| `port_status` | 执行 `show interface status`：端口状态、速率、双工；`structured=true` 返回 JSON 行（port/status/speed/duplex/flow_control/jumbo/medium/pattern/loopback/eee） |
+| `vlan_list` | 执行 `show vlan`：VLAN 与端口成员；`structured=true` 返回 JSON 行（vlan/name/status/ports） |
 | `running_config` | 执行 `show running-config`（输出可能较长且含敏感配置） |
 | `show_command` | 运行单条只读命令，必须以 `show ` 或 `display ` 开头；拒绝换行、分号、`&&`、`||` 等拼接 |
 | `lldp_neighbors` | 按端口执行 `show lldp neighbor-information interface <port>`（TL-SH5428 的正确语法），输出该端口的 LLDP 邻居，可能很长 |
 | `mac_table` | 把 `show mac address-table` 解析成 JSON 行（mac/vlan/port/type/aging），支持 `vlan`、`port`、`mac` 过滤和 `limit` |
 | `interface_counters` | 把 `show interface counters` 解析成每端口计数（收发包/字节、单播/组播/广播、碰撞、对齐错误、undersize/oversize/jumbo 等），可按 `port` 过滤 |
 | `config_backup` | 把 `show running-config` 保存成本地 `.cfg` 文件（默认 `~/.tplink-switch-mcp/backups`），返回路径、字节数、SHA-256；只读模式下可用 |
+| `config_diff` | 把当前 `show running-config` 与本地备份 `.cfg` 做逐行对比，返回新增/删除行及行号（`max_lines` 默认 50），用于回滚前确认差异；只读 |
 | `run_commands` | 在一个 SSH 会话里按顺序执行多条 CLI 命令。`dry_run=true` 只预览；真实执行需要写入门控 + `confirm=true`；reboot/reload/reset/erase/format/upgrade/restore/factory-reset/delete 还要 `allow_dangerous=true`；执行前自动保存 running-config 快照 |
 | `save_config` | 特权模式执行 `copy running-config startup-config`，自动应答 Y/N 确认；需要写入门控 + `confirm=true` |
 
@@ -135,10 +136,10 @@ tplink-switch-mcp.exe --http 127.0.0.1:8766
 
 1. 确认交换机已启用 SSH（当前设备 22 端口已开放），`TPLINK_SWITCH_USERNAME` / `PASSWORD` 可以登录本地用户账号。
 2. `switch_info`、`port_status`、`vlan_list` 验证只读输出。
-3. 其它只读查询：`mac_table`、`interface_counters`、`lldp_neighbors`（按端口），或用 `show_command` 执行单条 `show` 命令（如 `show mac address-table`）。
+3. 其它只读查询：`mac_table`、`interface_counters`、`lldp_neighbors`（按端口），或用 `show_command` 执行单条 `show` 命令（如 `show mac address-table`）；`port_status` / `vlan_list` 传 `structured=true` 可得 JSON。
 4. 修改前用 `config_backup` 导出 running-config（或依赖 `run_commands` 前的自动快照）。
 5. 需要改配置时，把 `TPLINK_SWITCH_ALLOW_WRITE=true` 启动服务：先用 `run_commands` 的 `dry_run=true` 预览命令计划，确认后 `confirm=true` 执行；危险命令还需 `allow_dangerous=true`。
-6. 执行后验证状态，再调用 `save_config(confirm=true)` 持久化（`copy running-config startup-config`）。
+6. 执行后验证状态，再调用 `save_config(confirm=true)` 持久化（`copy running-config startup-config`）；需要回滚对照时用 `config_diff(backup_path=...)`。
 
 ## 开发与测试
 
@@ -148,7 +149,7 @@ go vet ./...
 gofmt -l .
 ```
 
-测试覆盖提示符/确认提示识别、ANSI 清理、分页输出清理、只读命令校验、MAC 表与接口计数解析、run_commands 的 dry-run/危险命令/自动快照/save_config 逻辑；已在 TL-SH5428 上实测只读工具、config_backup、`run_commands` 写前快照和 `save_config`。
+测试覆盖提示符/确认提示识别、ANSI 清理、分页输出清理、只读命令校验、MAC 表/接口计数/端口状态/VLAN 解析、配置 diff、run_commands 的 dry-run/危险命令/自动快照/save_config 逻辑；已在 TL-SH5428 上实测只读工具、结构化输出、config_backup、config_diff、`run_commands` 写前快照和 `save_config`。
 
 目录结构：
 
@@ -159,6 +160,8 @@ internal/mcpserver/config.go  环境变量与写入门控
 internal/mcpserver/server.go  工具、Resource、Prompts 注册与传输
 internal/mcpserver/ops.go     备份、写前快照、run_commands 门控、save_config
 internal/mcpserver/stats.go   MAC 表与接口计数解析
+internal/mcpserver/ports.go   端口状态与 VLAN 解析
+internal/mcpserver/diff.go    running-config 与备份的逐行对比
 Dockerfile / .github/workflows 容器镜像与发布
 skills/tplink-switch/SKILL.md DSH/agent 技能说明
 ```
