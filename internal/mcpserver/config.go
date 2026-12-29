@@ -12,15 +12,19 @@ import (
 
 // Config holds switch connection settings and the write gate.
 type Config struct {
-	Host                string
-	Port                int
-	Username            string
-	Password            string
-	EnablePassword      string
-	Timeout             time.Duration
-	InsecureSkipHostKey bool
-	KnownHostsFile      string
-	AllowWrite          bool
+	Host                 string
+	Port                 int
+	Username             string
+	Password             string
+	EnablePassword       string
+	PrivateKeyPath       string
+	PrivateKeyPassphrase string
+	Timeout              time.Duration
+	InsecureSkipHostKey  bool
+	KnownHostsFile       string
+	AllowWrite           bool
+	AutoBackup           bool
+	BackupDir            string
 }
 
 func envOr(key, fallback string) string {
@@ -48,15 +52,19 @@ func envBool(key string, fallback bool) bool {
 // ConfigFromEnv reads TPLINK_SWITCH_* settings.
 func ConfigFromEnv() (Config, error) {
 	cfg := Config{
-		Host:                envOr("TPLINK_SWITCH_HOST", "192.168.30.2"),
-		Port:                22,
-		Username:            strings.TrimSpace(os.Getenv("TPLINK_SWITCH_USERNAME")),
-		Password:            os.Getenv("TPLINK_SWITCH_PASSWORD"),
-		EnablePassword:      os.Getenv("TPLINK_SWITCH_ENABLE_PASSWORD"),
-		Timeout:             30 * time.Second,
-		InsecureSkipHostKey: envBool("TPLINK_SWITCH_INSECURE_SKIP_HOST_KEY", true),
-		KnownHostsFile:      strings.TrimSpace(os.Getenv("TPLINK_SWITCH_KNOWN_HOSTS")),
-		AllowWrite:          envBool("TPLINK_SWITCH_ALLOW_WRITE", false),
+		Host:                 envOr("TPLINK_SWITCH_HOST", "192.168.30.2"),
+		Port:                 22,
+		Username:             strings.TrimSpace(os.Getenv("TPLINK_SWITCH_USERNAME")),
+		Password:             os.Getenv("TPLINK_SWITCH_PASSWORD"),
+		EnablePassword:       os.Getenv("TPLINK_SWITCH_ENABLE_PASSWORD"),
+		PrivateKeyPath:       strings.TrimSpace(os.Getenv("TPLINK_SWITCH_PRIVATE_KEY")),
+		PrivateKeyPassphrase: os.Getenv("TPLINK_SWITCH_PRIVATE_KEY_PASSPHRASE"),
+		Timeout:              30 * time.Second,
+		InsecureSkipHostKey:  envBool("TPLINK_SWITCH_INSECURE_SKIP_HOST_KEY", true),
+		KnownHostsFile:       strings.TrimSpace(os.Getenv("TPLINK_SWITCH_KNOWN_HOSTS")),
+		AllowWrite:           envBool("TPLINK_SWITCH_ALLOW_WRITE", false),
+		AutoBackup:           envBool("TPLINK_SWITCH_AUTO_BACKUP", true),
+		BackupDir:            strings.TrimSpace(os.Getenv("TPLINK_SWITCH_BACKUP_DIR")),
 	}
 	if raw := strings.TrimSpace(os.Getenv("TPLINK_SWITCH_PORT")); raw != "" {
 		port, err := strconv.Atoi(raw)
@@ -86,9 +94,15 @@ func ConfigFromEnv() (Config, error) {
 		if cfg.EnablePassword == "" {
 			cfg.EnablePassword = values["ENABLE_PASSWORD"]
 		}
+		if cfg.PrivateKeyPath == "" {
+			cfg.PrivateKeyPath = strings.TrimSpace(values["PRIVATE_KEY"])
+		}
+		if cfg.PrivateKeyPassphrase == "" {
+			cfg.PrivateKeyPassphrase = values["PRIVATE_KEY_PASSPHRASE"]
+		}
 	}
-	if cfg.Username == "" || cfg.Password == "" {
-		return cfg, errors.New("switch credentials are required: set TPLINK_SWITCH_USERNAME/TPLINK_SWITCH_PASSWORD or TPLINK_SWITCH_ENV_FILE")
+	if cfg.Username == "" || (cfg.Password == "" && cfg.PrivateKeyPath == "") {
+		return cfg, errors.New("switch credentials are required: set TPLINK_SWITCH_USERNAME with TPLINK_SWITCH_PASSWORD (or TPLINK_SWITCH_PRIVATE_KEY), or use TPLINK_SWITCH_ENV_FILE")
 	}
 	return cfg, nil
 }

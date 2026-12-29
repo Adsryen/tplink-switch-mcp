@@ -19,14 +19,16 @@ import (
 )
 
 type Config struct {
-	Host                string
-	Port                int
-	Username            string
-	Password            string
-	EnablePassword      string
-	Timeout             time.Duration
-	InsecureSkipHostKey bool
-	KnownHostsFile      string
+	Host                 string
+	Port                 int
+	Username             string
+	Password             string
+	EnablePassword       string
+	PrivateKeyPath       string
+	PrivateKeyPassphrase string
+	Timeout              time.Duration
+	InsecureSkipHostKey  bool
+	KnownHostsFile       string
 }
 
 func (c Config) Address() string {
@@ -45,8 +47,11 @@ func New(cfg Config) (*Client, error) {
 	if cfg.Port <= 0 || cfg.Port > 65535 {
 		return nil, errors.New("switch port must be between 1 and 65535")
 	}
-	if cfg.Username == "" || cfg.Password == "" {
-		return nil, errors.New("switch username and password are required")
+	if cfg.Username == "" {
+		return nil, errors.New("switch username is required")
+	}
+	if cfg.Password == "" && cfg.PrivateKeyPath == "" {
+		return nil, errors.New("switch password or private key is required")
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 30 * time.Second
@@ -69,10 +74,10 @@ func New(cfg Config) (*Client, error) {
 		}
 		hostKeyCallback = callback
 	}
-	password := cfg.Password
-	sshConfig := &ssh.ClientConfig{
-		User: cfg.Username,
-		Auth: []ssh.AuthMethod{
+	var authMethods []ssh.AuthMethod
+	if cfg.Password != "" {
+		password := cfg.Password
+		authMethods = append(authMethods,
 			ssh.Password(password),
 			ssh.KeyboardInteractive(func(_, _ string, questions []string, _ []bool) ([]string, error) {
 				answers := make([]string, len(questions))
@@ -81,7 +86,27 @@ func New(cfg Config) (*Client, error) {
 				}
 				return answers, nil
 			}),
-		},
+		)
+	}
+	if cfg.PrivateKeyPath != "" {
+		keyData, err := os.ReadFile(cfg.PrivateKeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read private key: %w", err)
+		}
+		var signer ssh.Signer
+		if cfg.PrivateKeyPassphrase != "" {
+			signer, err = ssh.ParsePrivateKeyWithPassphrase(keyData, []byte(cfg.PrivateKeyPassphrase))
+		} else {
+			signer, err = ssh.ParsePrivateKey(keyData)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("cannot parse private key: %w", err)
+		}
+		authMethods = append(authMethods, ssh.PublicKeys(signer))
+	}
+	sshConfig := &ssh.ClientConfig{
+		User:            cfg.Username,
+		Auth:            authMethods,
 		HostKeyCallback: hostKeyCallback,
 		Timeout:         cfg.Timeout,
 	}
@@ -95,6 +120,7 @@ var (
 	promptRe    = regexp.MustCompile(`^[A-Za-z0-9_.\-/]+(\([A-Za-z0-9_.\-]+\))?[>#]$`)
 	pagerRe     = regexp.MustCompile(`(?i)----\s*more\s*----|--more--|press any key to continue`)
 	passwordRe  = regexp.MustCompile(`(?i)password:\s*$`)
+	confirmRe   = regexp.MustCompile(`(?i)(\[y/n\]|\(y/n\)|\[yes/no\]|\(yes/no\))\s*:?\s*$`)
 	maxReadSize = 8 << 20
 )
 
@@ -122,6 +148,10 @@ func isPromptOrPassword(clean string) bool {
 		return true
 	}
 	return passwordRe.MatchString(lastLine(clean))
+}
+
+func isConfirmPrompt(clean string) bool {
+	return confirmRe.MatchString(lastLine(clean))
 }
 
 type shell struct {
@@ -199,6 +229,43 @@ func runOne(ctx context.Context, sh *shell, command string) (string, error) {
 		return "", err
 	}
 	return cleanCommandOutput(raw, command), nil
+}
+
+func runConfirmable(ctx context.Context, sh *shell, command, answer string) (string, error) {
+	if _, err := io.WriteString(sh.stdin, command+"\n"); err != nil {
+		return "", errors.New("failed to send command to switch")
+	}
+	var combined strings.Builder
+	for attempt := 0; attempt < 3; attempt++ {
+		part, err := sh.readUntil(ctx, func(clean string) bool {
+			return isPrompt(clean) || isConfirmPrompt(clean)
+		})
+		combined.WriteString(part)
+		if err != nil {
+			return cleanCommandOutput(combined.String(), command), err
+		}
+		if isPrompt(part) {
+			return cleanCommandOutput(combined.String(), command), nil
+		}
+		if isConfirmPrompt(part) {
+			if _, err := io.WriteString(sh.stdin, answer+"\n"); err != nil {
+				return "", errors.New("failed to answer switch confirmation prompt")
+			}
+		}
+	}
+	return cleanCommandOutput(combined.String(), command), errors.New("switch asked for confirmation too many times")
+}
+
+// SaveConfig persists the running configuration with the switch's privileged
+// CLI command and answers its Y/N confirmation prompt when one appears.
+func (c *Client) SaveConfig(ctx context.Context) (string, error) {
+	var output string
+	err := c.withShell(ctx, func(sh *shell) error {
+		var err error
+		output, err = runConfirmable(ctx, sh, "copy running-config startup-config", "y")
+		return err
+	})
+	return output, err
 }
 
 func (c *Client) withShell(ctx context.Context, fn func(*shell) error) error {

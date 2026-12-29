@@ -18,12 +18,15 @@ import (
 type Runner interface {
 	Run(ctx context.Context, command string) (string, error)
 	RunCommands(ctx context.Context, commands []string) ([]string, error)
+	SaveConfig(ctx context.Context) (string, error)
 }
 
 type Backend struct {
-	cli        Runner
-	allowWrite bool
-	host       string
+	cli               Runner
+	allowWrite        bool
+	host              string
+	autoBackupEnabled bool
+	backupDir         string
 }
 
 type Server struct {
@@ -39,22 +42,24 @@ automatically: include the switch's own save command when you want to persist co
 
 func New(cfg Config, version string) (*Server, error) {
 	cli, err := switchcli.New(switchcli.Config{
-		Host:                cfg.Host,
-		Port:                cfg.Port,
-		Username:            cfg.Username,
-		Password:            cfg.Password,
-		EnablePassword:      cfg.EnablePassword,
-		Timeout:             cfg.Timeout,
-		InsecureSkipHostKey: cfg.InsecureSkipHostKey,
-		KnownHostsFile:      cfg.KnownHostsFile,
+		Host:                 cfg.Host,
+		Port:                 cfg.Port,
+		Username:             cfg.Username,
+		Password:             cfg.Password,
+		EnablePassword:       cfg.EnablePassword,
+		PrivateKeyPath:       cfg.PrivateKeyPath,
+		PrivateKeyPassphrase: cfg.PrivateKeyPassphrase,
+		Timeout:              cfg.Timeout,
+		InsecureSkipHostKey:  cfg.InsecureSkipHostKey,
+		KnownHostsFile:       cfg.KnownHostsFile,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return newWithRunner(cli, cfg.AllowWrite, cfg.Host, version), nil
+	return newWithRunner(cli, cfg, version), nil
 }
 
-func newWithRunner(runner Runner, allowWrite bool, host, version string) *Server {
+func newWithRunner(runner Runner, cfg Config, version string) *Server {
 	s := server.NewMCPServer("tplink-switch-mcp", version,
 		server.WithToolCapabilities(false),
 		server.WithResourceCapabilities(false, false),
@@ -62,7 +67,13 @@ func newWithRunner(runner Runner, allowWrite bool, host, version string) *Server
 		server.WithRecovery(),
 		server.WithInstructions(instructions),
 	)
-	srv := &Server{mcp: s, backend: &Backend{cli: runner, allowWrite: allowWrite, host: host}}
+	srv := &Server{mcp: s, backend: &Backend{
+		cli:               runner,
+		allowWrite:        cfg.AllowWrite,
+		host:              cfg.Host,
+		autoBackupEnabled: cfg.AutoBackup,
+		backupDir:         cfg.BackupDir,
+	}}
 	srv.registerTools()
 	srv.registerResources()
 	srv.registerPrompts()
@@ -179,18 +190,14 @@ func (s *Server) registerTools() {
 	})
 
 	s.mcp.AddTool(mcp.NewTool("run_commands",
-		mcp.WithDescription("Run one or more CLI commands on the switch in a single SSH session. Requires TPLINK_SWITCH_ALLOW_WRITE=true and confirm=true. Commands are sent verbatim (one per line); CLI output is returned per command. This does not save configuration automatically."),
+		mcp.WithDescription("Run one or more CLI commands on the switch in a single SSH session. dry_run=true previews the parsed commands without sending anything. A real run requires TPLINK_SWITCH_ALLOW_WRITE=true and confirm=true; reboot/reload/reset/erase/format/upgrade/restore/factory-reset/delete commands additionally need allow_dangerous=true. A running-config snapshot is saved locally before execution (TPLINK_SWITCH_AUTO_BACKUP). Commands are sent verbatim; configuration is NOT saved automatically."),
 		mcp.WithString("commands", mcp.Required(), mcp.Description("CLI commands separated by newlines, e.g. \"configure\\ninterface gigabitEthernet 1/0/1\\ndescription uplink\\nend\".")),
+		mcp.WithBoolean("dry_run", mcp.DefaultBool(false), mcp.Description("When true only returns the parsed command plan; nothing is sent.")),
 		mcp.WithBoolean("confirm", mcp.DefaultBool(false), mcp.Description("Must be true to acknowledge running commands on the switch.")),
+		mcp.WithBoolean("allow_dangerous", mcp.DefaultBool(false), mcp.Description("Must be true to allow reboot/reload/reset/erase/format/upgrade/restore/factory-reset/delete commands.")),
 		mcp.WithReadOnlyHintAnnotation(false),
 		mcp.WithDestructiveHintAnnotation(true),
 	), func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		if !b.allowWrite {
-			return toolError(errors.New("writes are disabled; start the server with TPLINK_SWITCH_ALLOW_WRITE=true to enable run_commands"))
-		}
-		if !request.GetBool("confirm", false) {
-			return toolError(errors.New("confirm=true is required for run_commands"))
-		}
 		raw, err := request.RequireString("commands")
 		if err != nil {
 			return toolError(err)
@@ -204,19 +211,96 @@ func (s *Server) registerTools() {
 		if len(commands) == 0 {
 			return toolError(errors.New("commands is empty"))
 		}
-		outputs, err := b.cli.RunCommands(ctx, commands)
+		result, err := b.RunCommands(ctx, commands, request.GetBool("dry_run", false), request.GetBool("confirm", false), request.GetBool("allow_dangerous", false))
 		if err != nil {
 			return toolError(err)
 		}
-		result := make([]map[string]string, 0, len(commands))
-		for i, command := range commands {
-			output := ""
-			if i < len(outputs) {
-				output = outputs[i]
-			}
-			result = append(result, map[string]string{"command": command, "output": output})
+		return toolJSON(result)
+	})
+
+	s.mcp.AddTool(mcp.NewTool("save_config",
+		mcp.WithDescription("Persist the switch running configuration with 'copy running-config startup-config' in privileged mode, answering its Y/N confirmation prompt. Requires TPLINK_SWITCH_ALLOW_WRITE=true and confirm=true."),
+		mcp.WithBoolean("confirm", mcp.DefaultBool(false), mcp.Description("Must be true to acknowledge saving the switch configuration.")),
+		mcp.WithReadOnlyHintAnnotation(false),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+	), func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if !request.GetBool("confirm", false) {
+			return toolError(errors.New("confirm=true is required for save_config"))
+		}
+		result, err := b.SaveConfig(ctx)
+		if err != nil {
+			return toolError(err)
 		}
 		return toolJSON(result)
+	})
+
+	s.mcp.AddTool(mcp.NewTool("config_backup",
+		mcp.WithDescription("Save the switch running configuration (show running-config) to a local .cfg file and return path, bytes, and SHA-256. Works in read-only mode. Default directory: ~/.tplink-switch-mcp/backups (override with TPLINK_SWITCH_BACKUP_DIR)."),
+		mcp.WithString("output_path", mcp.Description("Optional local destination file path.")),
+		mcp.WithBoolean("overwrite", mcp.DefaultBool(false), mcp.Description("Replace output_path when it already exists (default false).")),
+		mcp.WithReadOnlyHintAnnotation(false),
+		mcp.WithDestructiveHintAnnotation(false),
+	), func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		result, err := b.ConfigBackup(ctx, request.GetString("output_path", ""), request.GetBool("overwrite", false))
+		if err != nil {
+			return toolError(err)
+		}
+		return toolJSON(result)
+	})
+
+	s.mcp.AddTool(mcp.NewTool("mac_table",
+		mcp.WithDescription("Read show mac address-table, parse it, and return structured JSON rows (mac, vlan, port, type, aging). Supports vlan/port/mac filters and a limit. Read-only."),
+		mcp.WithString("vlan", mcp.Description("Optional VLAN ID filter, e.g. 20.")),
+		mcp.WithString("port", mcp.Description("Optional exact port filter, e.g. Gi1/0/1.")),
+		mcp.WithString("mac", mcp.Description("Optional MAC substring filter, case-insensitive.")),
+		mcp.WithNumber("limit", mcp.DefaultNumber(100), mcp.Min(1), mcp.Max(500), mcp.Description("Maximum rows to return (default 100, max 500).")),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+	), func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		result, err := b.MACAddressTable(ctx, request.GetString("vlan", ""), request.GetString("port", ""), request.GetString("mac", ""), request.GetInt("limit", 100))
+		if err != nil {
+			return toolError(err)
+		}
+		return toolJSON(result)
+	})
+
+	s.mcp.AddTool(mcp.NewTool("interface_counters",
+		mcp.WithDescription("Read show interface counters and return parsed per-port numeric counters (tx/rx packets/bytes/unicast/multicast/broadcast, collisions, alignment, undersize, oversize, jumbo). Optional port filter. Read-only."),
+		mcp.WithString("port", mcp.Description("Optional exact port filter, e.g. Gi1/0/1 or Te1/0/25.")),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+	), func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		result, err := b.InterfaceCounters(ctx, request.GetString("port", ""))
+		if err != nil {
+			return toolError(err)
+		}
+		return toolJSON(result)
+	})
+
+	s.mcp.AddTool(mcp.NewTool("lldp_neighbors",
+		mcp.WithDescription("Show LLDP neighbor information for one interface: runs 'show lldp neighbor-information interface <port>' (TL-SH5428 syntax). Read-only; output can be long when many neighbors are learned on the port."),
+		mcp.WithString("port", mcp.Required(), mcp.Description("CLI interface name, e.g. gigabitEthernet 1/0/1 or tenGigabitEthernet 1/0/25.")),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+	), func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		port := strings.TrimSpace(request.GetString("port", ""))
+		if port == "" {
+			return toolError(errors.New("port is required"))
+		}
+		for _, ch := range port {
+			if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || strings.ContainsRune(" /.-_", ch)) {
+				return toolError(errors.New("port contains unsupported characters"))
+			}
+		}
+		output, err := b.cli.Run(ctx, "show lldp neighbor-information interface "+port)
+		if err != nil {
+			return toolError(err)
+		}
+		return toolText(output)
 	})
 }
 
@@ -232,18 +316,17 @@ const cliGuide = `# TL-SH5428 CLI 快速参考
 - show running-config     → running_config
 - 其它 show 命令           → show_command（必须以 show 或 display 开头）
 
-常见可用命令：show lldp neighbors、show mac address-table、show ip interface、show interface configuration。
+本机实测可用：show mac address-table（或用 mac_table 工具）、show interface counters（或用 interface_counters 工具）、show lldp（全局状态）、show lldp neighbor-information interface <port>（或用 lldp_neighbors 工具，按端口查询）。show lldp neighbors 在 TL-SH5428 固件 1.2.3 上报参数错误。
 
 ## 写入
 
-run_commands 需要 TPLINK_SWITCH_ALLOW_WRITE=true 且 confirm=true；命令原样发送，不会自动保存配置。
-需要保存时按交换机 CLI 的保存命令执行（常见为 copy running-config startup-config 或 save），以设备实际 CLI 为准。
+run_commands 支持 dry_run=true 先预览；真正执行需要 TPLINK_SWITCH_ALLOW_WRITE=true 且 confirm=true，reboot/reset/erase/delete 等命令还需要 allow_dangerous=true。执行前会自动把 show running-config 保存到本地（TPLINK_SWITCH_AUTO_BACKUP 默认开启）；不会自动保存配置，需调用 save_config（copy running-config startup-config，会自动应答 Y/N 确认）。
 
 ## 注意
 
 - 命令语法以 TL-SH5428 的 CLI 手册为准；不同固件版本可能不同。
 - 修改端口、VLAN、STP、聚合等可能中断网络，执行前确认。
-- 如果登录后是 > 用户模式且 show 失败，配置 TPLINK_SWITCH_ENABLE_PASSWORD 以便自动进入 enable 模式。`
+- 登录后是 > 用户模式时客户端会自动执行 enable；如果设备要求 enable 密码，配置 TPLINK_SWITCH_ENABLE_PASSWORD。`
 
 func (s *Server) registerResources() {
 	s.mcp.AddResource(mcp.NewResource("tplink-switch://cli-guide", "TL-SH5428 CLI 快速参考",
@@ -252,6 +335,29 @@ func (s *Server) registerResources() {
 	), func(_ context.Context, request mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
 		return []mcp.ResourceContents{&mcp.TextResourceContents{URI: request.Params.URI, MIMEType: "text/markdown", Text: cliGuide}}, nil
 	})
+
+	for _, item := range []struct {
+		uri     string
+		name    string
+		desc    string
+		command string
+	}{
+		{"tplink-switch://device/info", "设备信息", "实时 show system-info 输出（每次读取时查询交换机）。", "show system-info"},
+		{"tplink-switch://ports", "端口状态", "实时 show interface status 输出（每次读取时查询交换机）。", "show interface status"},
+		{"tplink-switch://vlans", "VLAN 表", "实时 show vlan 输出（每次读取时查询交换机）。", "show vlan"},
+	} {
+		item := item
+		s.mcp.AddResource(mcp.NewResource(item.uri, item.name,
+			mcp.WithMIMEType("text/plain"),
+			mcp.WithResourceDescription(item.desc),
+		), func(ctx context.Context, request mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+			output, err := s.backend.cli.Run(ctx, item.command)
+			if err != nil {
+				return nil, err
+			}
+			return []mcp.ResourceContents{&mcp.TextResourceContents{URI: request.Params.URI, MIMEType: "text/plain", Text: output}}, nil
+		})
+	}
 }
 
 func promptResult(description, text string) *mcp.GetPromptResult {
@@ -268,7 +374,7 @@ func (s *Server) registerPrompts() {
 - 用 switch_info 看型号、固件、运行时间。
 - 用 port_status 看端口 up/down、速率、双工，找出异常端口。
 - 用 vlan_list 看 VLAN 和端口成员。
-- 用 show_command 执行 show lldp neighbors 看邻居。
+- 用 show_command 试 show lldp 看 LLDP 全局状态（TL-SH5428 1.2.3 上 show lldp neighbors 报参数错误，邻居命令按本机帮助确认）。
 - 汇总：离线端口、速率协商异常、VLAN 异常、拓扑异常；不要修改配置。`
 		return promptResult("交换机巡检", text), nil
 	})
@@ -281,8 +387,60 @@ func (s *Server) registerPrompts() {
 		text := `诊断 TL-SH5428 的端口 ` + port + `：
 - 用 port_status 看该端口当前状态。
 - 用 show_command 执行 show interface configuration 或对应端口信息命令看配置。
-- 如有需要检查 show lldp neighbors 和 show mac address-table。
+- 如有需要检查 mac_table（show mac address-table）和 interface_counters；LLDP 用 show lldp 或本机支持的邻居命令。
 - 只读诊断，给出原因假设和验证步骤；需要修改配置时先征得用户同意。`
 		return promptResult("端口诊断", text), nil
+	})
+
+	s.mcp.AddPrompt(mcp.NewPrompt("vlan-audit",
+		mcp.WithPromptDescription("只读审计 VLAN 划分和端口成员，标出可能的异常。"),
+	), func(_ context.Context, _ mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		text := `请对这台 TL-SH5428 做 VLAN 只读审计：
+- 用 vlan_list 和 port_status 对比每个 VLAN 的成员端口与端口状态。
+- 用 show_command 执行 show vlan 或本机支持的 VLAN 详情命令。
+- 标出没有成员的 VLAN、成员很少的 VLAN、把未连接端口划入业务 VLAN、上行/互联端口 VLAN 配置不一致等可疑点。
+- 只读，不改配置。`
+		return promptResult("VLAN 审计", text), nil
+	})
+
+	s.mcp.AddPrompt(mcp.NewPrompt("port-security-audit",
+		mcp.WithPromptDescription("只读检查端口安全相关配置和异常流量计数。"),
+	), func(_ context.Context, _ mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		text := `请对这台 TL-SH5428 做端口与接入安全巡检：
+- 用 port_status 看端口 up/down；用 interface_counters 看错包、碰撞、巨帧等异常计数。
+- 用 mac_table 看 MAC 地址分布，找同一 MAC 在多个端口出现、某个端口有大量 MAC 等异常。
+- 如需看端口安全/风暴抑制/ACL 配置，用 show_command 和 running_config（输出可能很长，按需筛选）。
+- 只读，不改配置。`
+		return promptResult("端口安全巡检", text), nil
+	})
+
+	s.mcp.AddPrompt(mcp.NewPrompt("change-plan",
+		mcp.WithPromptDescription("把一次交换机配置变更做成可审阅的 CLI 计划，先 dry-run 再执行。"),
+		mcp.WithArgument("change", mcp.RequiredArgument(), mcp.ArgumentDescription("要做的变更，例如“把 Gi1/0/5 的描述改成 uplink-2”。")),
+	), func(_ context.Context, request mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		change := request.Params.Arguments["change"]
+		text := `交换机的变更需求：` + change + `
+- 先读当前状态（port_status / vlan_list / running_config / show_command），确认目标对象和 CLI 语法。
+- 列出完整的 CLI 命令计划，并注明每条命令的作用和可能影响。
+- 用 run_commands 配 dry_run=true 预览命令计划给用户确认（不发送）。
+- 用户同意后再 confirm=true 执行（需要 TPLINK_SWITCH_ALLOW_WRITE=true）；执行前确认已有 config_backup 或自动快照。
+- 执行后用只读工具验证，必要时再调用 save_config；save_config 需要 confirm=true。`
+		return promptResult("配置变更计划", text), nil
+	})
+
+	s.mcp.AddPrompt(mcp.NewPrompt("config-rollback",
+		mcp.WithPromptDescription("说明如何用运行配置备份回滚，并优先做最小范围的撤销。"),
+		mcp.WithArgument("backup_path", mcp.ArgumentDescription("本地 running-config 备份路径（可选）。")),
+	), func(_ context.Context, request mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		backupPath := request.Params.Arguments["backup_path"]
+		if backupPath == "" {
+			backupPath = "（未指定；先查看 ~/.tplink-switch-mcp/backups）"
+		}
+		text := `回滚 TL-SH5428 配置，参考备份：` + backupPath + `
+- 先用 config_backup 保存当前运行配置；确认备份文件存在且是 show running-config 文本。
+- 小幅改动优先用 CLI 精确撤销（例如把端口描述/VLAN 改回原值、关闭刚加的设置），不要直接整机重启或清配置。
+- 需要整机回退时，可按 TL-SH5428 手册用 TFTP 等方式导入 startup-config（copy tftp startup-config 等），然后重启生效；本 MCP 不自动执行整机恢复，必须先得到用户明确同意。
+- 恢复或重启会让当前 SSH 会话断开；操作前确认已有可用的本地备份。`
+		return promptResult("配置回滚", text), nil
 	})
 }
