@@ -19,20 +19,28 @@
 | `vlan_list` | 执行 `show vlan`：VLAN 与端口成员 |
 | `running_config` | 执行 `show running-config`（输出可能较长且含敏感配置） |
 | `show_command` | 运行单条只读命令，必须以 `show ` 或 `display ` 开头；拒绝换行、分号、`&&`、`||` 等拼接 |
-| `run_commands` | 在一个 SSH 会话里按顺序执行多条 CLI 命令（每行一条）。需要写入门控 + `confirm=true`；命令原样发送，不自动保存配置 |
+| `lldp_neighbors` | 按端口执行 `show lldp neighbor-information interface <port>`（TL-SH5428 的正确语法），输出该端口的 LLDP 邻居，可能很长 |
+| `mac_table` | 把 `show mac address-table` 解析成 JSON 行（mac/vlan/port/type/aging），支持 `vlan`、`port`、`mac` 过滤和 `limit` |
+| `interface_counters` | 把 `show interface counters` 解析成每端口计数（收发包/字节、单播/组播/广播、碰撞、对齐错误、undersize/oversize/jumbo 等），可按 `port` 过滤 |
+| `config_backup` | 把 `show running-config` 保存成本地 `.cfg` 文件（默认 `~/.tplink-switch-mcp/backups`），返回路径、字节数、SHA-256；只读模式下可用 |
+| `run_commands` | 在一个 SSH 会话里按顺序执行多条 CLI 命令。`dry_run=true` 只预览；真实执行需要写入门控 + `confirm=true`；reboot/reload/reset/erase/format/upgrade/restore/factory-reset/delete 还要 `allow_dangerous=true`；执行前自动保存 running-config 快照 |
+| `save_config` | 特权模式执行 `copy running-config startup-config`，自动应答 Y/N 确认；需要写入门控 + `confirm=true` |
 
 此外还提供：
 
-- MCP Resource：`tplink-switch://cli-guide`（常用命令与写入注意事项）
-- MCP Prompts：`audit-switch`（只读巡检）、`diagnose-port`（端口诊断，参数 `port`）
+- MCP Resources：`tplink-switch://cli-guide`（静态命令参考）、`tplink-switch://device/info`、`tplink-switch://ports`、`tplink-switch://vlans`（实时查询交换机）
+- MCP Prompts：`audit-switch`、`diagnose-port`、`vlan-audit`、`port-security-audit`、`change-plan`、`config-rollback`
+- Skill：`skills/tplink-switch/SKILL.md`（DSH/agent 使用指引，同步安装到本机 DSH）
 - 传输：stdio（默认）和 Streamable HTTP（`--http`）
 
 ## 安全模型
 
 - 默认只读：只有 `TPLINK_SWITCH_ALLOW_WRITE=true` 时才允许 `run_commands`，且每次调用要 `confirm=true`。
 - 只读工具只运行 `show`/`display` 命令；`show_command` 会拒绝换行、分号、`&&`、`||`、反引号等拼接。
-- `run_commands` 不做命令白名单，命令原样发送（包括配置、重启、保存等），执行前请自行确认。
-- 改配置后 **不会自动保存**；需要保存时按交换机实际 CLI 的保存命令执行（例如 `copy running-config startup-config` 或 `save`）。
+- `run_commands` 不做命令白名单；但包含 reboot/reload/reset/erase/format/upgrade/restore/factory-reset/delete 的命令必须额外传 `allow_dangerous=true`。执行前请先 `dry_run=true` 预览并确认。
+- `run_commands` 执行前会自动把 `show running-config` 保存到 `backups/auto/pre-write-*.cfg`（只保留最近 30 份，`TPLINK_SWITCH_AUTO_BACKUP=false` 可关闭）；快照失败则中止执行。
+- 改配置后 **不会自动保存**；需要持久化时调用 `save_config`（执行 `copy running-config startup-config` 并自动应答 Y/N 确认）。
+- 备份文件包含交换机配置（可能含密码、密钥），不要提交到 git 或外传。
 - 忘记密码或账号锁定不在本工具处理范围内。
 - SSH 主机密钥校验默认跳过（`TPLINK_SWITCH_INSECURE_SKIP_HOST_KEY=true`）；生产环境建议设为 `false` 并配置 `TPLINK_SWITCH_KNOWN_HOSTS`。
 - HTTP 模式没有内置鉴权，只应绑定 `127.0.0.1` 或可信内网。
@@ -68,13 +76,17 @@ docker run --rm -p 127.0.0.1:8766:8766 \
 | `TPLINK_SWITCH_HOST` | `192.168.30.2` | 交换机管理地址 |
 | `TPLINK_SWITCH_PORT` | `22` | SSH 端口 |
 | `TPLINK_SWITCH_USERNAME` | — | 登录用户名（必填） |
-| `TPLINK_SWITCH_PASSWORD` | — | 登录密码（必填） |
+| `TPLINK_SWITCH_PASSWORD` | — | 登录密码（与私钥二选一） |
+| `TPLINK_SWITCH_PRIVATE_KEY` | — | 可选：SSH 私钥文件路径（OpenSSH/PEM，RSA/ECDSA/ED25519）；配置后可用私钥认证 |
+| `TPLINK_SWITCH_PRIVATE_KEY_PASSPHRASE` | — | 可选：私钥口令 |
 | `TPLINK_SWITCH_ENABLE_PASSWORD` | — | 登录后提示符是 `>` 时客户端会自动执行 `enable`；如果设备要求 enable 密码，在这里配置该密码 |
-| `TPLINK_SWITCH_ENV_FILE` | — | 可选 dotenv 文件，读取 `USERNAME` / `PASSWORD` / `ENABLE_PASSWORD`；环境变量优先 |
+| `TPLINK_SWITCH_ENV_FILE` | — | 可选 dotenv 文件，读取 `USERNAME` / `PASSWORD` / `ENABLE_PASSWORD` / `PRIVATE_KEY` / `PRIVATE_KEY_PASSPHRASE`；环境变量优先 |
 | `TPLINK_SWITCH_TIMEOUT` | `30s` | 单条命令等待输出的超时 |
 | `TPLINK_SWITCH_INSECURE_SKIP_HOST_KEY` | `true` | 跳过 SSH 主机密钥校验；设为 `false` 时用 known_hosts |
 | `TPLINK_SWITCH_KNOWN_HOSTS` | `~/.ssh/known_hosts` | 校验主机密钥时的 known_hosts 路径 |
-| `TPLINK_SWITCH_ALLOW_WRITE` | `false` | 写入门控；`true` 才允许 `run_commands` |
+| `TPLINK_SWITCH_ALLOW_WRITE` | `false` | 写入门控；`true` 才允许 `run_commands` / `save_config` |
+| `TPLINK_SWITCH_AUTO_BACKUP` | `true` | `run_commands` 执行前自动保存 running-config 快照 |
+| `TPLINK_SWITCH_BACKUP_DIR` | `~/.tplink-switch-mcp/backups` | 本地备份目录（config_backup 默认输出和自动快照） |
 
 `.env` 示例（仅通过 `TPLINK_SWITCH_ENV_FILE` 指定时读取）：
 
@@ -82,6 +94,8 @@ docker run --rm -p 127.0.0.1:8766:8766 \
 USERNAME=admin
 PASSWORD=change-me
 ENABLE_PASSWORD=
+PRIVATE_KEY=
+PRIVATE_KEY_PASSPHRASE=
 ```
 
 ## 运行
@@ -121,9 +135,10 @@ tplink-switch-mcp.exe --http 127.0.0.1:8766
 
 1. 确认交换机已启用 SSH（当前设备 22 端口已开放），`TPLINK_SWITCH_USERNAME` / `PASSWORD` 可以登录本地用户账号。
 2. `switch_info`、`port_status`、`vlan_list` 验证只读输出。
-3. 其它只读命令用 `show_command`，例如 `show lldp neighbors`、`show mac address-table`。
-4. 需要改配置时，把 `TPLINK_SWITCH_ALLOW_WRITE=true` 启动服务，用 `run_commands` 逐行发送 CLI 命令并 `confirm=true`；按设备 CLI 的保存命令持久化。
-5. 修改前先保存一份 `show running-config` 输出，便于人工比对或回滚。
+3. 其它只读查询：`mac_table`、`interface_counters`、`lldp_neighbors`（按端口），或用 `show_command` 执行单条 `show` 命令（如 `show mac address-table`）。
+4. 修改前用 `config_backup` 导出 running-config（或依赖 `run_commands` 前的自动快照）。
+5. 需要改配置时，把 `TPLINK_SWITCH_ALLOW_WRITE=true` 启动服务：先用 `run_commands` 的 `dry_run=true` 预览命令计划，确认后 `confirm=true` 执行；危险命令还需 `allow_dangerous=true`。
+6. 执行后验证状态，再调用 `save_config(confirm=true)` 持久化（`copy running-config startup-config`）。
 
 ## 开发与测试
 
@@ -133,7 +148,7 @@ go vet ./...
 gofmt -l .
 ```
 
-测试覆盖提示符识别、ANSI 清理、分页输出清理、只读命令校验等纯函数；已在 TL-SH5428 上手工验证 SSH 登录、自动 enable 和只读工具输出。
+测试覆盖提示符/确认提示识别、ANSI 清理、分页输出清理、只读命令校验、MAC 表与接口计数解析、run_commands 的 dry-run/危险命令/自动快照/save_config 逻辑；已在 TL-SH5428 上实测只读工具、config_backup、`run_commands` 写前快照和 `save_config`。
 
 目录结构：
 
@@ -142,7 +157,10 @@ main.go                       入口（stdio / Streamable HTTP）
 internal/switchcli/client.go  SSH 交互会话、命令执行、提示符/分页处理
 internal/mcpserver/config.go  环境变量与写入门控
 internal/mcpserver/server.go  工具、Resource、Prompts 注册与传输
+internal/mcpserver/ops.go     备份、写前快照、run_commands 门控、save_config
+internal/mcpserver/stats.go   MAC 表与接口计数解析
 Dockerfile / .github/workflows 容器镜像与发布
+skills/tplink-switch/SKILL.md DSH/agent 技能说明
 ```
 
 ## 已知限制
@@ -150,7 +168,8 @@ Dockerfile / .github/workflows 容器镜像与发布
 - 仅支持 SSH CLI 传输；Telnet、Web API、SNMP 尚未实现（当前 TL-SH5428 的 SSH 22 已启用，Telnet 23 也开着）。
 - 已实测型号/固件见上；提示符按 TP-LINK CLI 的 `TL-SH5428>` / `TL-SH5428#` 及同类样式识别。如果设备要求 enable 密码，请配置 `TPLINK_SWITCH_ENABLE_PASSWORD`。
 - 分页输出（`---- More ----`）通过自动发送空格处理；若固件使用其它分页提示，可能需要在后续版本补充。
-- `run_commands` 不做语法校验和回滚；错误配置可能导致网络中断。
+- `run_commands` 不做语法校验；错误配置可能导致网络中断。配置回滚目前需要按备份文本人工/CLI 回退，未提供一键整机恢复工具。
+- `show lldp neighbors` 在本机固件报参数错误；已验证的邻居命令是按端口的 `show lldp neighbor-information interface <port>`（见 `lldp_neighbors` 工具）。
 - CLI 命令随固件版本变化；升级固件后请先只读验证。
 
 ## 许可
