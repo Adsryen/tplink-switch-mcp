@@ -14,7 +14,18 @@ import (
 	"time"
 )
 
-var dangerousCommandRe = regexp.MustCompile(`(?i)\b(reboot|reload|reset|erase|format|upgrade|restore|factory-reset|delete)\b`)
+var (
+	// rebootBlockedRe matches commands that reboot or reinitialize the switch.
+	// The target is a production device, so these are refused even when
+	// allow_dangerous=true (there is no flag that unlocks them).
+	rebootBlockedRe = regexp.MustCompile(`(?i)\b(reboot|reload|restart|factory-reset|factory\s+reset)\b`)
+	// configImportRe matches file-transfer copies that import/replace
+	// configuration (TFTP/USB/HTTP...). Full-config restore is not supported.
+	configImportRe = regexp.MustCompile(`(?i)\bcopy\s+(tftp|ftp|sftp|http|https|usb)\b`)
+	// dangerousCommandRe matches other destructive commands that are only
+	// allowed with allow_dangerous=true.
+	dangerousCommandRe = regexp.MustCompile(`(?i)\b(reset|erase|format|upgrade|restore|delete)\b`)
+)
 
 func (b *Backend) backupDirPath() string {
 	dir := strings.TrimSpace(b.backupDir)
@@ -170,11 +181,18 @@ func (b *Backend) RunCommands(ctx context.Context, commands []string, dryRun, co
 	if len(commands) == 0 {
 		return nil, errors.New("commands is empty")
 	}
-	var dangerous []string
+	var blocked, dangerous []string
 	for _, command := range commands {
+		if rebootBlockedRe.MatchString(command) || configImportRe.MatchString(command) {
+			blocked = append(blocked, command)
+			continue
+		}
 		if dangerousCommandRe.MatchString(command) {
 			dangerous = append(dangerous, command)
 		}
+	}
+	if len(blocked) > 0 {
+		return nil, fmt.Errorf("refused: this switch is a production device; restart and file-based config restore are never allowed (allow_dangerous does not unlock them): %s", strings.Join(blocked, "; "))
 	}
 	if dryRun {
 		note := "dry run only; nothing was sent to the switch"

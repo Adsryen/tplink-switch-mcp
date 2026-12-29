@@ -34,11 +34,12 @@ type Server struct {
 	backend *Backend
 }
 
-const instructions = `Manage a TP-LINK TL-SH5428 switch through its SSH CLI.
+const instructions = `Manage a TP-LINK TL-SH5428 switch (production device, no restart allowed) through its SSH CLI.
 Read tools run a single show command (show system-info, show interface status, show vlan,
 show running-config) and are always available. run_commands sends arbitrary CLI lines and
-requires TPLINK_SWITCH_ALLOW_WRITE=true plus confirm=true. Changing commands are NOT saved
-automatically: include the switch's own save command when you want to persist configuration.`
+requires TPLINK_SWITCH_ALLOW_WRITE=true plus confirm=true. Reboot/reload/factory-reset and
+file-based config import commands (copy tftp/usb/...) are always refused. Changes are never
+saved automatically: call save_config (copy running-config startup-config) to persist.`
 
 func New(cfg Config, version string) (*Server, error) {
 	cli, err := switchcli.New(switchcli.Config{
@@ -224,11 +225,11 @@ func (s *Server) registerTools() {
 	})
 
 	s.mcp.AddTool(mcp.NewTool("run_commands",
-		mcp.WithDescription("Run one or more CLI commands on the switch in a single SSH session. dry_run=true previews the parsed commands without sending anything. A real run requires TPLINK_SWITCH_ALLOW_WRITE=true and confirm=true; reboot/reload/reset/erase/format/upgrade/restore/factory-reset/delete commands additionally need allow_dangerous=true. A running-config snapshot is saved locally before execution (TPLINK_SWITCH_AUTO_BACKUP). Commands are sent verbatim; configuration is NOT saved automatically."),
+		mcp.WithDescription("Run one or more CLI commands on the switch in a single SSH session. dry_run=true previews the parsed commands without sending anything. A real run requires TPLINK_SWITCH_ALLOW_WRITE=true and confirm=true. Reboot/reload/restart/factory-reset and file-transfer config import (copy tftp/ftp/sftp/http/https/usb) are always refused because this is a production device that must not restart; allow_dangerous does not unlock them. reset/erase/format/upgrade/restore/delete still need allow_dangerous=true. A running-config snapshot is saved locally before execution (TPLINK_SWITCH_AUTO_BACKUP). Configuration is NOT saved automatically; call save_config."),
 		mcp.WithString("commands", mcp.Required(), mcp.Description("CLI commands separated by newlines, e.g. \"configure\\ninterface gigabitEthernet 1/0/1\\ndescription uplink\\nend\".")),
 		mcp.WithBoolean("dry_run", mcp.DefaultBool(false), mcp.Description("When true only returns the parsed command plan; nothing is sent.")),
 		mcp.WithBoolean("confirm", mcp.DefaultBool(false), mcp.Description("Must be true to acknowledge running commands on the switch.")),
-		mcp.WithBoolean("allow_dangerous", mcp.DefaultBool(false), mcp.Description("Must be true to allow reboot/reload/reset/erase/format/upgrade/restore/factory-reset/delete commands.")),
+		mcp.WithBoolean("allow_dangerous", mcp.DefaultBool(false), mcp.Description("Must be true to allow reset/erase/format/upgrade/restore/delete commands. It never unlocks reboot/reload/restart/factory-reset or config-file imports.")),
 		mcp.WithReadOnlyHintAnnotation(false),
 		mcp.WithDestructiveHintAnnotation(true),
 	), func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -373,12 +374,16 @@ const cliGuide = `# TL-SH5428 CLI 快速参考
 
 ## 写入
 
-run_commands 支持 dry_run=true 先预览；真正执行需要 TPLINK_SWITCH_ALLOW_WRITE=true 且 confirm=true，reboot/reset/erase/delete 等命令还需要 allow_dangerous=true。执行前会自动把 show running-config 保存到本地（TPLINK_SWITCH_AUTO_BACKUP 默认开启）；不会自动保存配置，需调用 save_config（copy running-config startup-config，会自动应答 Y/N 确认）。
+本设备是业务交换机，禁止重启。run_commands 会无条件拦截 reboot/reload/restart/factory-reset，以及 copy tftp/ftp/sftp/http/https/usb 这类整机配置导入命令，allow_dangerous 也不放行。其它破坏性命令（reset/erase/format/upgrade/restore/delete）需要 allow_dangerous=true。
+
+run_commands 支持 dry_run=true 先预览；真正执行需要 TPLINK_SWITCH_ALLOW_WRITE=true 且 confirm=true。执行前会自动把 show running-config 保存到本地（TPLINK_SWITCH_AUTO_BACKUP 默认开启）；不会自动保存配置，需调用 save_config（copy running-config startup-config，会自动应答 Y/N 确认）。
+
+不支持整机配置恢复。回滚只在运行配置里做最小范围的精确撤销（对照 config_diff 的差异行，用 CLI 把单项改回原值），不重启、不导入 startup-config。
 
 ## 注意
 
 - 命令语法以 TL-SH5428 的 CLI 手册为准；不同固件版本可能不同。
-- 修改端口、VLAN、STP、聚合等可能中断网络，执行前确认。
+- 修改端口、VLAN、STP、聚合等可能中断网络，执行前确认；变更要能增量完成，不依赖重启。
 - 登录后是 > 用户模式时客户端会自动执行 enable；如果设备要求 enable 密码，配置 TPLINK_SWITCH_ENABLE_PASSWORD。`
 
 func (s *Server) registerResources() {
@@ -475,6 +480,7 @@ func (s *Server) registerPrompts() {
 		text := `交换机的变更需求：` + change + `
 - 先读当前状态（port_status / vlan_list / running_config / show_command），确认目标对象和 CLI 语法。
 - 列出完整的 CLI 命令计划，并注明每条命令的作用和可能影响。
+- 这台是业务设备，禁止任何重启类操作（reboot/reload/restart/factory-reset/upgrade）和整机配置导入；计划必须只包含运行配置里的增量修改，MCP 会无条件拦截重启类命令。
 - 用 run_commands 配 dry_run=true 预览命令计划给用户确认（不发送）。
 - 用户同意后再 confirm=true 执行（需要 TPLINK_SWITCH_ALLOW_WRITE=true）；执行前确认已有 config_backup 或自动快照。
 - 执行后用只读工具验证，必要时再调用 save_config；save_config 需要 confirm=true。`
@@ -482,18 +488,19 @@ func (s *Server) registerPrompts() {
 	})
 
 	s.mcp.AddPrompt(mcp.NewPrompt("config-rollback",
-		mcp.WithPromptDescription("说明如何用运行配置备份回滚，并优先做最小范围的撤销。"),
+		mcp.WithPromptDescription("用运行配置备份做最小范围的精确撤销；不重启、不做整机恢复。"),
 		mcp.WithArgument("backup_path", mcp.ArgumentDescription("本地 running-config 备份路径（可选）。")),
 	), func(_ context.Context, request mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
 		backupPath := request.Params.Arguments["backup_path"]
 		if backupPath == "" {
 			backupPath = "（未指定；先查看 ~/.tplink-switch-mcp/backups）"
 		}
-		text := `回滚 TL-SH5428 配置，参考备份：` + backupPath + `
-- 先用 config_backup 保存当前运行配置；确认备份文件存在且是 show running-config 文本。
-- 小幅改动优先用 CLI 精确撤销（例如把端口描述/VLAN 改回原值、关闭刚加的设置），不要直接整机重启或清配置。
-- 需要整机回退时，可按 TL-SH5428 手册用 TFTP 等方式导入 startup-config（copy tftp startup-config 等），然后重启生效；本 MCP 不自动执行整机恢复，必须先得到用户明确同意。
-- 恢复或重启会让当前 SSH 会话断开；操作前确认已有可用的本地备份。`
+		text := `撤销 TL-SH5428 的配置变更，参考备份：` + backupPath + `
+- 这台是业务交换机，不允许重启：本流程只做运行配置里的精确撤销，不做整机恢复、不导入 startup-config、不执行 reboot/reload/factory-reset。
+- 先用 config_diff 对比当前 running-config 和备份，列出 added/removed 行。
+- 按差异设计最小范围的 CLI 撤销命令（把端口描述/VLAN/ACL/路由等单项改回备份里的值），先用 run_commands 的 dry_run=true 给用户确认。
+- 用户确认后 confirm=true 执行；执行前会自动快照，执行后用 config_diff 复验差异是否清零，再按需 save_config(confirm=true)。
+- 如果差异无法通过运行配置里的增量命令撤销，或需要重启/整机替换才能恢复，停下来把差异清单和原因交给用户人工处理。`
 		return promptResult("配置回滚", text), nil
 	})
 }

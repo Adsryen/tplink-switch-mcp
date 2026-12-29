@@ -17,11 +17,12 @@
 
 ## 写操作与安全
 
+- 这台是**业务交换机，不允许重启**：只做运行配置内的增量修改，不设计任何需要重启才能生效的变更。
 - 默认只读；写需要服务端 `TPLINK_SWITCH_ALLOW_WRITE=true`。
-- `run_commands`：先用 `dry_run=true` 预览；真实执行需要 `confirm=true`；含 reboot/reload/reset/erase/format/upgrade/restore/factory-reset/delete 的命令还需要 `allow_dangerous=true`。
+- `run_commands`：先用 `dry_run=true` 预览；真实执行需要 `confirm=true`；含 reboot/reload/restart/factory-reset 或 `copy tftp/ftp/sftp/http/https/usb` 整机导入的命令会被无条件拒绝（`allow_dangerous` 也不放行）；其它破坏性命令（reset/erase/format/upgrade/restore/delete）需 `allow_dangerous=true`。
 - `run_commands` 执行前会自动把 running-config 另存到 `backups/auto/pre-write-*.cfg`；快照失败会中止执行。
 - 改完运行配置不会自动持久化，需要 `save_config(confirm=true)`（执行 `copy running-config startup-config`，会自动应答 Y/N 确认）。
-- 整机恢复工具目前没有；回退时先用 `config_diff` 和备份文本确认差异，再人工/CLI 回退，或按手册用 TFTP 导入 startup-config（会重启，先征得用户同意）。
+- 不提供整机恢复，也不走 TFTP/startup-config 导入或重启：回滚只用 `config_diff` 找出差异，再在运行配置里逐项精确撤销；无法增量撤销的差异列给用户人工处理。
 
 ## 登录与 CLI 注意
 
@@ -35,4 +36,4 @@
 
 - **巡检**：`switch_info` → `port_status(structured=true)` → `vlan_list(structured=true)` → `mac_table` → `interface_counters`。
 - **改配置**：`config_backup` → 读当前状态 → 设计 CLI 命令 → `run_commands(dry_run=true)` → 用户确认 → `run_commands(confirm=true)` → 只读验证 → `save_config(confirm=true)`。
-- **回滚前对照**：`config_diff(backup_path="...")`，按新增/删除行决定精确撤销。
+- **回滚**：`config_backup` → `config_diff(backup_path="...")` → 按 added/removed 行设计精确撤销命令 → `run_commands(dry_run=true)` → 用户确认 → `run_commands(confirm=true)` → `config_diff` 复验 → 按需 `save_config`。

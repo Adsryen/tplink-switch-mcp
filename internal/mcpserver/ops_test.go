@@ -93,7 +93,7 @@ func TestRunCommandsDryRunAndGuards(t *testing.T) {
 	fake := &fakeRunner{cmdOutputs: []string{"ok"}}
 
 	b := &Backend{cli: fake, allowWrite: false}
-	preview, err := b.RunCommands(ctx, []string{"configure terminal", "reboot"}, true, false, false)
+	preview, err := b.RunCommands(ctx, []string{"configure terminal", "delete flash:/old.cfg"}, true, false, false)
 	if err != nil {
 		t.Fatalf("dry run: %v", err)
 	}
@@ -114,7 +114,7 @@ func TestRunCommandsDryRunAndGuards(t *testing.T) {
 	if _, err := b.RunCommands(ctx, []string{"configure terminal"}, false, false, false); err == nil {
 		t.Fatal("expected confirm error")
 	}
-	if _, err := b.RunCommands(ctx, []string{"reboot"}, false, true, false); err == nil {
+	if _, err := b.RunCommands(ctx, []string{"delete flash:/old.cfg"}, false, true, false); err == nil {
 		t.Fatal("expected dangerous command error")
 	}
 	if len(fake.ranCommands) != 0 {
@@ -126,6 +126,31 @@ func TestRunCommandsDryRunAndGuards(t *testing.T) {
 	}
 	if result["saved"] != false || len(fake.ranCommands) != 1 {
 		t.Fatalf("unexpected execution result: %+v", result)
+	}
+}
+
+func TestRunCommandsNeverAllowsRestartOrConfigImport(t *testing.T) {
+	ctx := context.Background()
+	fake := &fakeRunner{cmdOutputs: []string{"ok"}}
+	b := &Backend{cli: fake, allowWrite: true}
+	blocked := []string{
+		"reboot",
+		"reload",
+		"restart",
+		"factory-reset",
+		"copy tftp startup-config",
+		"copy tftp://10.0.0.1/startup.cfg running-config",
+		"copy usb:/startup.cfg startup-config",
+	}
+	for _, command := range blocked {
+		for _, dryRun := range []bool{true, false} {
+			if _, err := b.RunCommands(ctx, []string{command}, dryRun, true, true); err == nil {
+				t.Fatalf("expected %q (dry_run=%v) to be refused even with allow_dangerous=true", command, dryRun)
+			}
+		}
+	}
+	if len(fake.ranCommands) != 0 {
+		t.Fatalf("blocked commands must never execute: %v", fake.ranCommands)
 	}
 }
 
