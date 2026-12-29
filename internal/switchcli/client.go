@@ -253,7 +253,7 @@ func (c *Client) withShell(ctx context.Context, fn func(*shell) error) error {
 	if err != nil {
 		return fmt.Errorf("waiting for the switch prompt failed: %w", err)
 	}
-	if c.cfg.EnablePassword != "" && strings.HasSuffix(lastLine(initial), ">") {
+	if strings.HasSuffix(lastLine(initial), ">") {
 		if _, err := io.WriteString(stdin, "enable\n"); err != nil {
 			return errors.New("failed to send enable command")
 		}
@@ -262,6 +262,9 @@ func (c *Client) withShell(ctx context.Context, fn func(*shell) error) error {
 			return fmt.Errorf("entering enable mode failed: %w", err)
 		}
 		if passwordRe.MatchString(lastLine(res)) {
+			if c.cfg.EnablePassword == "" {
+				return errors.New("switch requires an enable password; set TPLINK_SWITCH_ENABLE_PASSWORD")
+			}
 			if _, err := io.WriteString(stdin, c.cfg.EnablePassword+"\n"); err != nil {
 				return errors.New("failed to send enable password")
 			}

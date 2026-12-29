@@ -8,7 +8,7 @@
 ## 状态说明
 
 项目按 TL-SH5428 的 CLI 命令（`show system-info`、`show interface status`、`show vlan`、`show running-config` 等）实现，命令语法参考 TP-LINK JetStream 系列 CLI 文档。
-**尚未在真机上实测**：当前这台 TL-SH5428 只开放了 80/443/23，SSH 22 端口关闭；使用前请先在交换机 Web 后台启用 SSH，并建议先用只读工具（`switch_info`、`port_status`）验证输出。
+已在本机 TL-SH5428（硬件 2.0，固件 1.2.3 Build 20250915 Rel.61148(s)）上实测：`switch_info`、`port_status`、`vlan_list` 正常。该固件 SSH 登录后是 `TL-SH5428>` 用户模式，需要 `enable` 才能执行 `show` 命令；客户端检测到 `>` 提示符后会自动执行 `enable` 进入特权模式。
 
 ## 功能
 
@@ -69,7 +69,7 @@ docker run --rm -p 127.0.0.1:8766:8766 \
 | `TPLINK_SWITCH_PORT` | `22` | SSH 端口 |
 | `TPLINK_SWITCH_USERNAME` | — | 登录用户名（必填） |
 | `TPLINK_SWITCH_PASSWORD` | — | 登录密码（必填） |
-| `TPLINK_SWITCH_ENABLE_PASSWORD` | — | 可选的 enable 密码；配置后若登录提示符是 `>` 会自动执行 `enable` 进入特权模式 |
+| `TPLINK_SWITCH_ENABLE_PASSWORD` | — | 登录后提示符是 `>` 时客户端会自动执行 `enable`；如果设备要求 enable 密码，在这里配置该密码 |
 | `TPLINK_SWITCH_ENV_FILE` | — | 可选 dotenv 文件，读取 `USERNAME` / `PASSWORD` / `ENABLE_PASSWORD`；环境变量优先 |
 | `TPLINK_SWITCH_TIMEOUT` | `30s` | 单条命令等待输出的超时 |
 | `TPLINK_SWITCH_INSECURE_SKIP_HOST_KEY` | `true` | 跳过 SSH 主机密钥校验；设为 `false` 时用 known_hosts |
@@ -119,7 +119,7 @@ tplink-switch-mcp.exe --http 127.0.0.1:8766
 
 ## 使用流程
 
-1. 在交换机 Web 后台启用 SSH（当前设备 22 端口未开），确认 `TPLINK_SWITCH_USERNAME` / `PASSWORD` 可以登录。
+1. 确认交换机已启用 SSH（当前设备 22 端口已开放），`TPLINK_SWITCH_USERNAME` / `PASSWORD` 可以登录本地用户账号。
 2. `switch_info`、`port_status`、`vlan_list` 验证只读输出。
 3. 其它只读命令用 `show_command`，例如 `show lldp neighbors`、`show mac address-table`。
 4. 需要改配置时，把 `TPLINK_SWITCH_ALLOW_WRITE=true` 启动服务，用 `run_commands` 逐行发送 CLI 命令并 `confirm=true`；按设备 CLI 的保存命令持久化。
@@ -133,7 +133,7 @@ go vet ./...
 gofmt -l .
 ```
 
-测试覆盖提示符识别、ANSI 清理、分页输出清理、只读命令校验等纯函数；SSH 交互流程未在真机上验证。
+测试覆盖提示符识别、ANSI 清理、分页输出清理、只读命令校验等纯函数；已在 TL-SH5428 上手工验证 SSH 登录、自动 enable 和只读工具输出。
 
 目录结构：
 
@@ -147,8 +147,8 @@ Dockerfile / .github/workflows 容器镜像与发布
 
 ## 已知限制
 
-- 仅支持 SSH CLI 传输；Telnet、Web API、SNMP 尚未实现（这台 TL-SH5428 目前 23/Telnet 开放、22/SSH 关闭）。
-- 未在 TL-SH5428 真机上实测；提示符按 TP-LINK CLI 常见的 `Switch#` / `Switch(config)#` 样式识别。如果登录后提示符不同或命令需要特权模式，请配置 `TPLINK_SWITCH_ENABLE_PASSWORD`。
+- 仅支持 SSH CLI 传输；Telnet、Web API、SNMP 尚未实现（当前 TL-SH5428 的 SSH 22 已启用，Telnet 23 也开着）。
+- 已实测型号/固件见上；提示符按 TP-LINK CLI 的 `TL-SH5428>` / `TL-SH5428#` 及同类样式识别。如果设备要求 enable 密码，请配置 `TPLINK_SWITCH_ENABLE_PASSWORD`。
 - 分页输出（`---- More ----`）通过自动发送空格处理；若固件使用其它分页提示，可能需要在后续版本补充。
 - `run_commands` 不做语法校验和回滚；错误配置可能导致网络中断。
 - CLI 命令随固件版本变化；升级固件后请先只读验证。
